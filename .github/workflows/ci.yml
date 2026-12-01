@@ -1,0 +1,162 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1" # weekly: catch dependency drift and new advisories
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: "22"
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg16
+        env:
+          POSTGRES_USER: stockmind
+          POSTGRES_PASSWORD: stockmind_ci_pass
+          POSTGRES_DB: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U stockmind" --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      TEST_PG_OWNER_URL: postgresql://stockmind:stockmind_ci_pass@localhost:5432
+      TEST_REDIS_URL: redis://localhost:6379/15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+      - run: pip install -r requirements-dev.txt pip-audit
+      - name: Lint
+        run: |
+          ruff check app alembic tests
+          ruff format --check app alembic tests
+      - name: Tests (migrated database, RLS, app role)
+        run: python -m pytest --cov=app --cov-report=term-missing:skip-covered --cov-fail-under=85
+      - name: API contract matches the committed frontend spec
+        run: |
+          python -m app.cli export-openapi -o /tmp/openapi.json
+          diff -u ../frontend/openapi.json /tmp/openapi.json
+      - name: Dependency audit
+        run: pip-audit -r requirements.txt
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Generated API types are up to date
+        run: |
+          npm run gen:api
+          git diff --exit-code -- src/lib/api/schema.d.ts
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+        env:
+          API_INTERNAL_URL: http://localhost:8000
+      - name: No secrets in the client bundle
+        run: |
+          ! grep -rEl "SECRET_KEY|OPENAI_API_KEY|sk-[A-Za-z0-9]{20,}|stockmind_.*_pass" .next/static
+      - name: Dependency audit
+        run: npm audit --omit=dev --audit-level=high
+
+  e2e:
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg16
+        env:
+          POSTGRES_USER: stockmind
+          POSTGRES_PASSWORD: stockmind_ci_pass
+          POSTGRES_DB: stockmind
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U stockmind" --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+    env:
+      APP_ENV: development
+      LOG_FORMAT: console
+      SECRET_KEY: ci-only-secret-key-0123456789abcdefghijklmnop
+      DATABASE_URL: postgresql+asyncpg://stockmind_app:ci_app_pass@localhost:5432/stockmind
+      DATABASE_MIGRATION_URL: postgresql+psycopg://stockmind:stockmind_ci_pass@localhost:5432/stockmind
+      APP_DB_PASSWORD: ci_app_pass
+      REDIS_URL: redis://localhost:6379/0
+      # Every E2E test signs up (and refreshes) from the same IP. The per-IP limits themselves
+      # are covered by backend tests (SEC-05); here they would only make the browser suite flaky.
+      RATE_LIMIT_AUTH_PER_MINUTE: "120"
+      RATE_LIMIT_REFRESH_PER_MINUTE: "240"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Start API and worker
+        working-directory: backend
+        run: |
+          pip install -r requirements.txt
+          python -m app.cli db-init
+          # Smoke-run the synthetic dataset CLI (8 weeks; the full 156 weeks is a slow test).
+          DEMO_USER_PASSWORD=Ci-demo-pass-2026 python -m app.cli seed-demo --weeks 8 --email-domain ci-demo.example.com
+          nohup uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers --timeout-keep-alive 75 > ../api.log 2>&1 &
+          nohup python -m app.worker > ../worker.log 2>&1 &
+      - name: Build and start web
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+          API_INTERNAL_URL=http://127.0.0.1:8000 npm run build
+          cp -r .next/static .next/standalone/.next/static && cp -r public .next/standalone/public
+          (cd .next/standalone && PORT=3000 HOSTNAME=127.0.0.1 KEEP_ALIVE_TIMEOUT=75000 nohup node server.js > ../../../web.log 2>&1 &)
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:3000/login > /dev/null && break; sleep 1; done
+      - name: Playwright
+        working-directory: frontend
+        run: npx playwright test
+      - name: Logs on failure
+        if: failure()
+        run: tail -n 100 api.log worker.log web.log
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: frontend/playwright-report
+          retention-days: 7

@@ -1,0 +1,24 @@
+# Edge proxy: the only service published to the host.
+#
+# Why it exists: Caddy replaces any X-Forwarded-For sent by a client with the real
+# client address. Next.js passes that header through to the API unchanged, and the API
+# trusts it only from the internal web network (TRUSTED_PROXIES). Without this edge,
+# a client could spoof its IP and dodge per-IP rate limits.
+
+{
+	admin off
+	# Local/demo: plain HTTP. For a real deployment, replace ":80" below with your
+	# domain (e.g. "stockmind.example.com") and delete this line to get automatic HTTPS.
+	auto_https off
+}
+
+:80 {
+	encode zstd gzip
+	reverse_proxy web:3000 {
+		# Close idle upstream connections well before the web server does (75 s,
+		# KEEP_ALIVE_TIMEOUT), so a request is never sent on a socket the server is closing.
+		transport http {
+			keepalive 30s
+		}
+	}
+}

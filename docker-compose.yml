@@ -1,0 +1,137 @@
+# StockMind AI: full stack.
+#
+#   cp .env.example .env      # then set the three passwords/secrets
+#   docker compose up --build
+#   open http://localhost:3000
+#
+# Request path: browser → edge (Caddy) → web (Next.js) → api (FastAPI) → db / redis.
+# Only `edge` is published to the host. See docker-compose.dev.yml for hot reload.
+
+name: stockmind
+
+x-backend-build: &backend-build
+  context: ./backend
+  target: runtime
+
+x-backend-env: &backend-env
+  APP_ENV: ${APP_ENV:-development}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  LOG_FORMAT: json
+  SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env}
+  DATABASE_URL: postgresql+asyncpg://${APP_DB_ROLE:-stockmind_app}:${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env}@db:5432/${POSTGRES_DB:-stockmind}
+  DATABASE_MIGRATION_URL: postgresql+psycopg://${POSTGRES_USER:-stockmind}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-stockmind}
+  APP_DB_ROLE: ${APP_DB_ROLE:-stockmind_app}
+  APP_DB_PASSWORD: ${APP_DB_PASSWORD}
+  REDIS_URL: redis://redis:6379/0
+  # Forwarded client IPs are trusted only from the web container (fixed address below).
+  TRUSTED_PROXIES: '["${WEB_IP:-172.28.0.10}/32"]'
+  FRONTEND_URL: ${PUBLIC_URL:-http://localhost:3000}
+  COOKIE_SECURE: ${COOKIE_SECURE:-false}
+  ENABLE_API_DOCS: ${ENABLE_API_DOCS:-true}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  SEED_DEMO_ON_INIT: ${SEED_DEMO_ON_INIT:-false}
+  DEMO_USER_PASSWORD: ${DEMO_USER_PASSWORD:-}
+
+services:
+  db:
+    image: pgvector/pgvector:0.8.0-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-stockmind}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-stockmind}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [backend]
+
+  # One-shot: create/refresh the non-owner app role, then run Alembic migrations.
+  migrate:
+    build: *backend-build
+    image: stockmind-backend:local
+    command: ["python", "-m", "app.cli", "db-init"]
+    environment: *backend-env
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+    networks: [backend]
+
+  api:
+    build: *backend-build
+    image: stockmind-backend:local
+    restart: unless-stopped
+    environment: *backend-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    networks: [backend, frontend]
+
+  worker:
+    build: *backend-build
+    image: stockmind-backend:local
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    environment: *backend-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [backend]
+
+  web:
+    build:
+      context: ./frontend
+      target: runtime
+      args:
+        API_INTERNAL_URL: http://api:8000
+    image: stockmind-web:local
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      frontend:
+        ipv4_address: ${WEB_IP:-172.28.0.10}
+
+  edge:
+    image: caddy:2.8.4-alpine
+    restart: unless-stopped
+    ports:
+      - "${PUBLIC_PORT:-3000}:80"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      - web
+    networks: [frontend]
+
+networks:
+  backend: {}
+  # Fixed subnet so the API can trust exactly one forwarding address (the web container).
+  # If `docker compose up` reports "Pool overlaps", pick a free range in .env:
+  # FRONTEND_SUBNET and a WEB_IP inside it.
+  frontend:
+    ipam:
+      config:
+        - subnet: ${FRONTEND_SUBNET:-172.28.0.0/16}
+
+volumes:
+  pgdata: {}
+  caddy_data: {}

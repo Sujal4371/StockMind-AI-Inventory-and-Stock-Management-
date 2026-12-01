@@ -1,0 +1,91 @@
+"""Import every ORM model so Base.metadata is complete (Alembic, tests)."""
+
+from app.alerts.models import Alert
+from app.auth.models import Organization, PasswordResetToken, RefreshToken, User
+from app.forecasting.models import DemandHistory, ForecastModel, ForecastRun, ForecastValue
+from app.inventory.models import (
+    Category,
+    InventoryBalance,
+    Item,
+    ItemUomConversion,
+    StockPolicy,
+    StockTransaction,
+    Uom,
+    Warehouse,
+)
+from app.platform.models import AuditLog, DocumentSequence, IdempotencyKey, Job, OutboxMessage
+from app.procurement.models import (
+    GoodsReceipt,
+    GoodsReceiptLine,
+    POStatusHistory,
+    PurchaseOrder,
+    PurchaseOrderLine,
+    PurchaseRequisition,
+    PurchaseRequisitionLine,
+    Quotation,
+    QuotationLine,
+    Supplier,
+    SupplierDelivery,
+    SupplierItem,
+    SupplierPriceHistory,
+)
+from app.production.models import (
+    Bom,
+    BomLine,
+    Holiday,
+    ProductionLine,
+    ProductionOrder,
+    ProductionOrderMaterial,
+)
+from app.twin.models import (
+    SimulationRun,
+    SimulationScenario,
+    SimulationSnapshot,
+)
+
+__all__ = [
+    "Alert",
+    "AuditLog",
+    "Bom",
+    "BomLine",
+    "Category",
+    "DemandHistory",
+    "DocumentSequence",
+    "ForecastModel",
+    "ForecastRun",
+    "ForecastValue",
+    "GoodsReceipt",
+    "GoodsReceiptLine",
+    "Holiday",
+    "IdempotencyKey",
+    "InventoryBalance",
+    "Item",
+    "ItemUomConversion",
+    "Job",
+    "Organization",
+    "OutboxMessage",
+    "POStatusHistory",
+    "PasswordResetToken",
+    "ProductionLine",
+    "ProductionOrder",
+    "ProductionOrderMaterial",
+    "PurchaseOrder",
+    "PurchaseOrderLine",
+    "PurchaseRequisition",
+    "PurchaseRequisitionLine",
+    "Quotation",
+    "QuotationLine",
+    "RefreshToken",
+    "SimulationRun",
+    "SimulationScenario",
+    "SimulationSnapshot",
+    "StockPolicy",
+    "StockTransaction",
+    "Supplier",
+    "SupplierDelivery",
+    "SupplierItem",
+    "SupplierPriceHistory",
+    "Uom",
+    "User",
+    "Warehouse",
+]
